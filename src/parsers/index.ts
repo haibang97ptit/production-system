@@ -4,6 +4,7 @@ import { BatchReportParser } from './base.parser';
 import { GeaBatchReportParser } from './gea.parser';
 import { FetteParser } from './fette.parser';
 import { BlisterCP250Parser } from './blister.parser';
+import { BmaxParser } from './bmax.parser';
 import { ParsedBatchReport } from '../types/batch.types';
 import { logger } from '../utils/logger';
 
@@ -28,6 +29,7 @@ const parsers: BatchReportParser[] = [
   new GeaBatchReportParser(),
   new FetteParser(),
   new BlisterCP250Parser(),
+  new BmaxParser(),
 ];
 
 /**
