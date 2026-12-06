@@ -15,6 +15,10 @@ export interface BatchReportParser {
    */
   canParse(pdfText: string): boolean;
 
-  /** Trích xuất dữ liệu batch từ text */
-  parse(pdfText: string): ParsedBatchReport;
+  /**
+   * Trích xuất dữ liệu batch từ text.
+   * fileName (tên file, không kèm thư mục) chỉ dùng làm thông tin phụ, VD máy GEA đặt tên file
+   * kèm giờ bắt đầu "..._2025-04-11 130234.pdf" → giúp xác định định dạng ngày.
+   */
+  parse(pdfText: string, fileName?: string): ParsedBatchReport;
 }

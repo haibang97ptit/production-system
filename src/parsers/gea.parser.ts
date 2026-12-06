@@ -16,6 +16,26 @@ interface GeaEvent {
 }
 
 const EVENT_STAMP_LINE_RE = /^\s*(\d{1,2}[-./]\d{1,2}[-./]\d{4}\s+\d{1,2}:\d{2}:\d{2})\s*$/;
+const PRINT_DATE_RE = /Print Date\/Time:\s*\n\s*(\d{1,2}[-./]\d{1,2}[-./]\d{4}\s+\d{1,2}:\d{2}:\d{2})/g;
+// "Recipe started in operation 3 (Soaking HSG)", "Change of a operation to operation 4 (Washing HSG)"
+const OPERATION_EVENT_RE =
+  /(?:Recipe (started|stopped) in|Change of a operation to) operation (\d+) \(([^)]+)\)/;
+
+/** Tên file GEA kèm giờ bắt đầu: "CN018150_WIP_110425-01_2025-04-11 130234.pdf" */
+function startTimeFromFileName(fileName: string | undefined): Date | null {
+  const m = fileName?.match(/_(\d{4})-(\d{2})-(\d{2}) (\d{2})(\d{2})(\d{2})\.pdf$/i);
+  if (!m) return null;
+  const d = new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}`);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function tryParseTime(stamp: string, fmt: DateFormat): number | null {
+  try {
+    return parseVnDateTime(stamp, fmt).getTime();
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Parser GENERIC cho tất cả máy vendor GEA (dùng chung format báo cáo).
@@ -49,22 +69,28 @@ export class GeaBatchReportParser implements BatchReportParser {
       /General Batch Information/i.test(pdfText) &&
       /Batch Number:/i.test(pdfText) &&
       /Recipe Report/i.test(pdfText) &&
-      /Step Counter:/i.test(pdfText)
+      // Có bảng step (Process Variables), hoặc không có nhưng còn sự kiện chuyển công đoạn
+      (/Step Counter:/i.test(pdfText) || OPERATION_EVENT_RE.test(pdfText))
     );
   }
 
-  parse(pdfText: string): ParsedBatchReport {
+  parse(pdfText: string, fileName?: string): ParsedBatchReport {
     const general = this.parseGeneralInfo(pdfText);
     const events = this.extractEvents(pdfText);
     const stepStamps = [...pdfText.matchAll(this.timingRegex())].flatMap((m) => [m[1], m[2]]);
     const stampFormat = this.detectStampFormat(
       pdfText,
       [...stepStamps, ...events.map((e) => e.stamp)],
-      stepStamps[0],
-      general.headerStart
+      stepStamps[0] ?? events[0]?.stamp,
+      general,
+      startTimeFromFileName(fileName)
     );
 
-    const steps = this.parseSteps(pdfText, stampFormat);
+    // Một số report (VD GFB PRO 60 vệ sinh WIP) xuất không kèm Process Variables → không có
+    // bảng step. Khi đó dựng step từ sự kiện chuyển công đoạn trong Alarms & Events.
+    const steps = /Step Counter:/i.test(pdfText)
+      ? this.parseSteps(pdfText, stampFormat)
+      : this.stepsFromOperationEvents(events, stampFormat);
     if (steps.length === 0) {
       throw new Error('GEA parser: could not extract any step');
     }
@@ -100,6 +126,7 @@ export class GeaBatchReportParser implements BatchReportParser {
     operator?: string; // Batch Start User
     batchEndUser?: string;
     headerStart: string; // "Start Date/Time" trên header (chuỗi gốc)
+    headerEnd: string; // "End Date/Time" trên header (chuỗi gốc)
   } {
     const machineMatch = text.match(
       /\n([A-Z][A-Za-z0-9 ]+?)([A-Z]{2}\d{6,8})\nType:/
@@ -170,48 +197,96 @@ export class GeaBatchReportParser implements BatchReportParser {
       operator,
       batchEndUser,
       headerStart: headerMatch[1],
+      headerEnd: headerMatch[2],
     };
   }
 
   /**
    * Xác định định dạng ngày của giờ step / sự kiện:
    *  1. Trong chính các mốc đó có ngày > 12 hoặc tháng > 12 → biết chắc.
-   *  2. Không thì: xác định định dạng của phần còn lại (header, recipe...), đọc giờ bắt đầu
-   *     trên header, rồi chọn cách đọc giờ step đầu tiên cho kết quả GẦN header nhất.
-   *     VD header "12/11/2026 15:45:06" (ngày/tháng → 12/11), step "11/12/2026 15:45:12":
-   *     đọc tháng/ngày → 12/11 (lệch 6 giây) ✓, đọc ngày/tháng → 11/12 (lệch 1 tháng) ✗.
+   *  2. Tên file có giờ bắt đầu dạng "_2025-04-11 130234" (không nhầm được) → chọn cách đọc
+   *     cho mốc đầu tiên GẦN giờ đó nhất.
+   *  3. Không thì so với giờ bắt đầu trên header. Định dạng header chỉ suy từ chính các mốc
+   *     header (Start/End/Print Date) — KHÔNG dùng ngày tạo recipe vì phần đó có thể theo
+   *     định dạng khác. VD header "11/04/2025" (ngày/tháng) nhưng recipe "07/19/2023" (tháng/ngày).
    */
   private detectStampFormat(
     text: string,
     stamps: string[],
-    firstStepStart: string | undefined,
-    headerStart: string
+    firstStamp: string | undefined,
+    header: { headerStart: string; headerEnd: string },
+    fileNameStart: Date | null
   ): DateFormat {
     const strict = detectDateFormatStrict(stamps.join('\n'));
     if (strict) return strict;
 
+    const headerStamps = [
+      header.headerStart,
+      header.headerEnd,
+      ...[...text.matchAll(PRINT_DATE_RE)].map((m) => m[1]),
+    ];
     let rest = text;
     for (const s of new Set(stamps)) rest = rest.split(s).join(' ');
-    const headerFormat = detectDateFormatStrict(rest) ?? 'dd/mm';
-    if (!firstStepStart) return headerFormat;
+    const headerFormat =
+      detectDateFormatStrict(headerStamps.join('\n')) ?? detectDateFormatStrict(rest) ?? 'dd/mm';
+    if (!firstStamp) return headerFormat;
 
-    const tryParse = (s: string, f: DateFormat): number | null => {
-      try {
-        return parseVnDateTime(s, f).getTime();
-      } catch {
-        return null;
-      }
-    };
-    const ref = tryParse(headerStart, headerFormat);
+    const ref = fileNameStart?.getTime() ?? tryParseTime(header.headerStart, headerFormat);
     if (ref === null) return headerFormat;
     const gap = (f: DateFormat) => {
-      const t = tryParse(firstStepStart, f);
+      const t = tryParseTime(firstStamp, f);
       return t === null ? Infinity : Math.abs(t - ref);
     };
     const ddGap = gap('dd/mm');
     const mmGap = gap('mm/dd');
     if (ddGap === mmGap) return headerFormat;
     return ddGap < mmGap ? 'dd/mm' : 'mm/dd';
+  }
+
+  /**
+   * Dựng step từ sự kiện chuyển công đoạn (dùng khi report không có bảng step):
+   *   "Recipe started in operation 3 (Soaking HSG)"          → bắt đầu / chạy lại công đoạn
+   *   "Change of a operation to operation 4 (Washing HSG)"   → sang công đoạn mới
+   *   "Recipe stopped in operation 13 (Drying HSG)"          → tạm dừng
+   * Chạy lại đúng công đoạn đang dở (chưa bị dừng) không tạo step mới.
+   * Step cuối chưa đóng kết thúc ở sự kiện cuối cùng (thường là "Process close").
+   */
+  private stepsFromOperationEvents(events: GeaEvent[], fmt: DateFormat): ParsedStep[] {
+    type Open = { op: string; name: string; start: number };
+    const steps: { name: string; start: number; end: number }[] = [];
+    let open: Open | null = null;
+    let lastTime: number | null = null;
+
+    for (const e of events) {
+      const time = tryParseTime(e.stamp, fmt);
+      if (time === null) continue;
+      lastTime = time;
+      const m = e.description.match(OPERATION_EVENT_RE);
+      if (!m) continue;
+      const [, kind, op, name] = m;
+      const close = () => {
+        if (open) steps.push({ name: open.name, start: open.start, end: time });
+        open = null;
+      };
+      if (kind === 'stopped') {
+        close();
+      } else if (!(kind === 'started' && open && (open as Open).op === op)) {
+        close();
+        open = { op, name: name.trim(), start: time };
+      }
+    }
+    if (open && lastTime !== null) {
+      const o = open as Open;
+      steps.push({ name: o.name, start: o.start, end: Math.max(o.start, lastTime) });
+    }
+
+    return steps.map((s, i) => ({
+      stepCounter: i + 1,
+      stepName: s.name,
+      startTime: new Date(s.start),
+      endTime: new Date(s.end),
+      durationSeconds: Math.round((s.end - s.start) / 1000),
+    }));
   }
 
   /**

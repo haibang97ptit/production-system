@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import path from 'path';
 import pdfParse from 'pdf-parse';
 import { BatchReportParser } from './base.parser';
 import { GeaBatchReportParser } from './gea.parser';
@@ -48,7 +49,7 @@ export async function parsePdfFile(filePath: string): Promise<ParsedBatchReport>
   }
 
   logger.debug(`Using ${parser.machineType} parser for ${filePath}`);
-  return parser.parse(text);
+  return parser.parse(text, path.basename(filePath));
 }
 
 export { parsers };
