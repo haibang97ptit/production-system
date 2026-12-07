@@ -146,6 +146,15 @@ x-api-key: xxx
 
 Mặc định 300 requests / 15 phút / IP. Sửa qua `RATE_LIMIT_MAX` và `RATE_LIMIT_WINDOW_MINUTES` trong `.env`.
 
+### Số lô sản xuất và báo cáo vệ sinh
+
+- **Lô sản xuất**: số lô = năm + số thứ tự, VD `260124` = năm 2026, lô 0124. Các mẻ con
+  (`260124-sub01`, `260124-sizing-sub01`, `260124-01`...) được gộp về lô `260124`; số gốc nằm
+  trong `metadata.rawBatchNumber`, phần đuôi trong `metadata.subLot`.
+- **Báo cáo vệ sinh** (tên file có `_CWIP_` của máy bao phim, `_WIP_` của máy sấy GFB): số batch
+  trong file là NGÀY vệ sinh (`260124` = 26/01/2024), không phải lô. Lưu thành batch
+  `CWIP-260124`, `metadata.cleaning = true` → không bao giờ lẫn vào lô sản xuất cùng số.
+
 ### Ví dụ response `/api/batches/EN2603501`
 
 ```json

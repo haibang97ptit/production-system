@@ -27,7 +27,8 @@ export class NotABatchReportError extends Error {
  *
  *  1: (dữ liệu cũ = 0) GEA: đọc ngày theo tên file, ngày sự kiện tách riêng, step từ sự kiện
  *     chuyển công đoạn, step cuối thiếu tổng kết, report in lại, lần chạy không có dữ liệu.
- *     Thêm máy BMAX.
+ *     Thêm máy BMAX. Báo cáo vệ sinh (CWIP / WIP) lưu thành batch "CWIP-<ngày>" để không
+ *     trùng lô sản xuất; mẻ con "260124-sub01" gộp về lô "260124".
  */
 export const PARSER_VERSION = 1;
 

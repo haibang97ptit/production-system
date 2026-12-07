@@ -36,6 +36,39 @@ function startTimeFromFileName(fileName: string | undefined): Date | null {
   return isNaN(d.getTime()) ? null : d;
 }
 
+/**
+ * Phân loại số batch trong report GEA:
+ *
+ *  - Báo cáo VỆ SINH (tên file có "_CWIP_" (máy bao phim) hoặc "_WIP_" (máy sấy GFB),
+ *    hoặc processType chứa "Cleaning"): số batch là NGÀY vệ sinh dạng ddmmyy, VD "260124" =
+ *    26/01/2024 — KHÔNG phải lô sản xuất. Lưu thành "CWIP-<số gốc>" để không bao giờ trùng
+ *    với lô sản xuất cùng số.
+ *  - Báo cáo SẢN XUẤT: số lô = năm + số thứ tự, VD "260124" = năm 2026, lô 0124. Lô chạy
+ *    chia nhiều mẻ ("260124-sub01", "260124-sizing-sub01", "260124-01"...) được gộp về lô
+ *    "260124"; phần đuôi giữ trong metadata.subLot.
+ *
+ * Số gốc luôn giữ trong metadata.rawBatchNumber khi khác số lưu.
+ */
+export function classifyBatchNumber(
+  raw: string,
+  fileName: string | undefined,
+  processType: string | undefined
+): { batchNumber: string; metadata: Record<string, unknown> } {
+  const isCleaning =
+    /_C?WIP_/i.test(fileName ?? '') || /cleaning/i.test(processType ?? '');
+  if (isCleaning) {
+    return { batchNumber: `CWIP-${raw}`, metadata: { cleaning: true, rawBatchNumber: raw } };
+  }
+
+  const m = raw.match(/^(\d{6})-+(.*?)-*$/);
+  if (m) {
+    const metadata: Record<string, unknown> = { rawBatchNumber: raw };
+    if (m[2]) metadata.subLot = m[2];
+    return { batchNumber: m[1], metadata };
+  }
+  return { batchNumber: raw, metadata: {} };
+}
+
 function tryParseTime(stamp: string, fmt: DateFormat): number | null {
   try {
     return parseVnDateTime(stamp, fmt).getTime();
@@ -131,8 +164,11 @@ export class GeaBatchReportParser implements BatchReportParser {
       metadata.noProcessData = true;
     }
 
+    const batch = classifyBatchNumber(general.batchNumber, fileName, general.processType);
+    Object.assign(metadata, batch.metadata);
+
     return {
-      batchNumber: general.batchNumber,
+      batchNumber: batch.batchNumber,
       productCode: general.productCode,
       productName: general.productName,
       machineId: general.machineId,
