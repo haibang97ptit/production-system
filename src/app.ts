@@ -32,7 +32,7 @@ export function createApp(): Application {
     cors({
       origin: corsOrigins,
       methods: ['GET', 'POST', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'x-api-key'],
+      allowedHeaders: ['Content-Type', 'x-api-key', 'Authorization'],
       credentials: false,
     })
   );
@@ -59,7 +59,7 @@ export function createApp(): Application {
     })
   );
 
-  // Protected routes (API key nếu config.API_KEY set)
+  // Protected routes: API key riêng từng phần mềm (xem services/api-client.service.ts)
   app.use('/api', apiKeyAuth);
   app.use('/api/batches', batchRoutes);
   app.use('/api/machines', machineRoutes);

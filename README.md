@@ -128,19 +128,55 @@ Full docs tại `/docs` (Swagger).
 | Method | Endpoint | Mô tả |
 |---|---|---|
 | GET | `/api/health` | Health check + DB stats + sync status |
-| GET | `/api/batches` | Danh sách batch (filter from/to/productCode) |
+| GET | `/api/batches` | Danh sách batch, phân trang (filter from/to/updatedSince/productCode) |
 | GET | `/api/batches/:batchNumber` | Chi tiết 1 batch |
 | GET | `/api/machines` | Danh sách máy đã ghi nhận |
-| GET | `/api/machines/:machineId/summary` | Tổng hợp hiệu suất máy |
 
-### Authentication
+### Authentication — API key riêng cho từng phần mềm
 
-Nếu `.env` có `API_KEY=xxx`, mọi request `/api/batches`, `/api/machines` phải kèm header:
+Mỗi phần mềm tích hợp được cấp 1 key riêng → biết bên nào gọi (log ghi `[tên]`), thu hồi
+từng bên mà không ảnh hưởng bên khác. DB chỉ lưu SHA-256 của key, key gốc chỉ hiện 1 lần.
+
+**Quản lý key** (chạy trên server):
+```bash
+APP="docker compose -f docker-compose.yml -f docker-compose.prod.yml exec app node dist/scripts/api-client.js"
+$APP create mes      # tạo key cho phần mềm "mes" → copy key gửi cho bên tích hợp
+$APP list            # danh sách, trạng thái, lần gọi gần nhất
+$APP rotate mes      # cấp key mới, key cũ hết hiệu lực
+$APP revoke mes      # thu hồi quyền
 ```
-x-api-key: xxx
-```
+Thu hồi / đổi key có hiệu lực trong tối đa 1 phút.
 
-`/api/health` và `/docs` luôn public.
+**Bên tích hợp gửi key** bằng 1 trong 2 header:
+```
+x-api-key: brk_xxxxxxxx
+Authorization: Bearer brk_xxxxxxxx
+```
+Sai / thiếu key → `401 {"error":{"message":"Missing or invalid API key"}}`.
+
+- Xác thực **bật** khi đã tạo ít nhất 1 client hoặc `.env` có `API_KEY` (cơ chế cũ, vẫn
+  dùng được, tên client = `env`). Chưa có key nào → API mở, log khởi động có cảnh báo.
+- `/api/health` và `/docs` luôn public.
+- Key gửi dạng chữ thường qua HTTP: trong LAN nội bộ chấp nhận được; nếu gọi qua mạng
+  ngoài / Internet thì phải đặt sau reverse proxy có HTTPS.
+
+### Phân trang `/api/batches`
+
+```
+GET /api/batches?limit=50&offset=0
+{
+  "data": [ ... ],
+  "pagination": { "total": 1175, "limit": 50, "offset": 0, "hasMore": true, "nextOffset": 50 }
+}
+```
+- `limit` mặc định 50, tối đa 200. Trang tiếp: gọi lại với `offset = nextOffset` đến khi `hasMore = false`.
+- Thứ tự cố định: mới nhất trước (`overallStartTime` giảm dần, rồi `batchNumber`).
+- Tham số sai → `400`, `error.details` liệt kê từng tham số.
+- **Đồng bộ tăng dần**: `updatedSince=<ISO time>` chỉ trả batch tạo mới / thay đổi từ mốc đó, sắp theo
+  `updatedAt` tăng dần. Bên tích hợp lưu `updatedAt` lớn nhất đã nhận, lần sau gọi lại với mốc đó
+  (bao gồm mốc → có thể nhận lại vài batch, khử trùng theo `batchNumber`), rồi gọi
+  `/api/batches/{batchNumber}` để lấy chi tiết.
+- `/api/machines/{machineId}/summary` đang TẠM ẨN (chưa phân trang).
 
 ### Rate limit
 

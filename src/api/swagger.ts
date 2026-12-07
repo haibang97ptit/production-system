@@ -10,6 +10,14 @@ export const swaggerSpec = swaggerJsdoc({
         'API cung cấp dữ liệu thời gian hoạt động của các máy sản xuất, đọc từ file PDF report',
     },
     servers: [{ url: '/', description: 'Current server' }],
+    components: {
+      securitySchemes: {
+        ApiKeyHeader: { type: 'apiKey', in: 'header', name: 'x-api-key' },
+        BearerAuth: { type: 'http', scheme: 'bearer' },
+      },
+    },
+    // Mọi endpoint cần 1 trong 2 cách gửi key (trừ /api/health: security: [])
+    security: [{ ApiKeyHeader: [] }, { BearerAuth: [] }],
     tags: [
       { name: 'Batches', description: 'Truy vấn dữ liệu mẻ sản xuất' },
       { name: 'Machines', description: 'Truy vấn dữ liệu máy' },

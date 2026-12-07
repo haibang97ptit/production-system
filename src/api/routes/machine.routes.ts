@@ -1,8 +1,5 @@
 import { Router } from 'express';
-import {
-  getMachines,
-  getMachineSummaryHandler,
-} from '../controllers/machine.controller';
+import { getMachines } from '../controllers/machine.controller';
 
 const router = Router();
 
@@ -18,28 +15,8 @@ const router = Router();
  */
 router.get('/', getMachines);
 
-/**
- * @openapi
- * /api/machines/{machineId}/summary:
- *   get:
- *     tags: [Machines]
- *     summary: Tổng hợp hiệu suất 1 máy trong khoảng thời gian
- *     parameters:
- *       - in: path
- *         name: machineId
- *         required: true
- *         schema: { type: string }
- *         example: CN018153
- *       - in: query
- *         name: from
- *         schema: { type: string, format: date-time }
- *       - in: query
- *         name: to
- *         schema: { type: string, format: date-time }
- *     responses:
- *       200:
- *         description: Tổng hợp gồm tổng số batch, tổng thời gian chạy, chi tiết từng run
- */
-router.get('/:machineId/summary', getMachineSummaryHandler);
+// /api/machines/{machineId}/summary: TẠM ẨN (chưa phân trang, response quá lớn).
+// Code vẫn còn ở controllers/machine.controller.ts → getMachineSummaryHandler; bật lại bằng:
+// router.get('/:machineId/summary', getMachineSummaryHandler);
 
 export default router;

@@ -1,32 +1,68 @@
 import { Request, Response, NextFunction } from 'express';
-import { config } from '../../config';
 import { logger } from '../../utils/logger';
+import {
+  AuthenticatedClient,
+  authenticate,
+  isAuthEnabled,
+} from '../../services/api-client.service';
+
+declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace Express {
+    interface Request {
+      apiClient?: AuthenticatedClient;
+    }
+  }
+}
+
+/** Lấy key từ header "x-api-key" hoặc "Authorization: Bearer <key>". */
+function extractKey(req: Request): string | undefined {
+  const header = req.header('x-api-key');
+  if (header) return header.trim();
+  const auth = req.header('authorization');
+  const m = auth?.match(/^Bearer\s+(\S+)$/i);
+  return m?.[1];
+}
 
 /**
- * API key authentication middleware.
- * Chỉ áp dụng khi config.API_KEY được set.
- * Client cần gửi header "x-api-key: <value>" trong mỗi request.
- * Bỏ qua các route public như /docs, /api/health.
+ * Xác thực API key cho các route /api/* (trừ /api/health, gắn trước middleware này).
+ *
+ * Bật khi .env có API_KEY hoặc đã tạo ít nhất 1 client (scripts/api-client.ts).
+ * Chưa có key nào → cho qua (dev / LAN nội bộ), server có cảnh báo lúc khởi động.
  */
-export function apiKeyAuth(req: Request, res: Response, next: NextFunction): void {
-  if (!config.API_KEY) {
-    return next();
-  }
+export async function apiKeyAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    if (!(await isAuthEnabled())) return next();
 
-  const publicPaths = ['/api/health', '/docs', '/'];
-  if (publicPaths.some((p) => req.path === p || req.path.startsWith(p + '/'))) {
-    return next();
+    const key = extractKey(req);
+    const client = key ? await authenticate(key) : null;
+    if (!client) {
+      logger.warn(
+        `Unauthorized access to ${req.originalUrl} from ${req.ip} (${key ? 'invalid' : 'missing'} API key)`
+      );
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      res.status(401).json({ error: { message: 'Missing or invalid API key' } });
+      return;
+    }
+    req.apiClient = client;
+    next();
+  } catch (e) {
+    next(e); // lỗi DB → 500, không cho qua
   }
+}
 
-  const key = req.header('x-api-key');
-  if (!key || key !== config.API_KEY) {
-    logger.warn(
-      `Unauthorized access to ${req.originalUrl} from ${req.ip} (missing/invalid x-api-key)`
-    );
-    res.status(401).json({ error: { message: 'Missing or invalid API key' } });
-    return;
-  }
-  next();
+/** Ghi trạng thái xác thực lúc khởi động; cảnh báo nếu API đang mở không cần key. */
+export async function logAuthStatus(): Promise<void> {
+  try {
+    if (await isAuthEnabled()) {
+      logger.info('API key authentication: ENABLED');
+    } else {
+      logger.warn(
+        'API authentication is DISABLED: no API_KEY in .env and no API client created. ' +
+          'Create one: node dist/scripts/api-client.js create <name>'
+      );
+    }
+  } catch {}
 }
 
 /**

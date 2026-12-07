@@ -3,6 +3,7 @@ import { logger } from './utils/logger';
 import { createApp } from './app';
 import { startSyncWorker } from './workers/sync.worker';
 import { prisma } from './db/prisma';
+import { logAuthStatus } from './api/middlewares/security';
 import type { Server } from 'http';
 
 async function main(): Promise<void> {
@@ -19,11 +20,7 @@ async function main(): Promise<void> {
     logger.info(`API listening on port ${config.PORT}`);
     logger.info(`Environment: ${config.NODE_ENV}`);
     logger.info(`Swagger UI: http://localhost:${config.PORT}/docs`);
-    if (config.API_KEY) {
-      logger.info('API key authentication: ENABLED');
-    } else {
-      logger.warn('API key authentication: DISABLED (set API_KEY in .env to enable)');
-    }
+    void logAuthStatus();
   });
 
   // Timeouts phù hợp với hệ thống nội bộ (nginx/proxy defaults)

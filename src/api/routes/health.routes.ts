@@ -12,6 +12,7 @@ const startedAt = new Date();
  *   get:
  *     tags: [System]
  *     summary: Kiểm tra hệ thống hoạt động (DB, worker sync)
+ *     security: []
  *     responses:
  *       200:
  *         description: OK

@@ -25,6 +25,7 @@ model Batch {
 
   @@map("batches")
   @@index([overallStartTime])
+  @@index([updatedAt])
 }
 
 // Mỗi lần 1 máy chạy 1 batch = 1 record
@@ -82,4 +83,19 @@ model ParsedFile {
 
   @@map("parsed_files")
   @@index([parsedAt])
+}
+
+// Phần mềm bên ngoài được phép gọi API. Mỗi phần mềm 1 key riêng → thu hồi độc lập.
+// Chỉ lưu SHA-256 của key; key gốc chỉ hiện 1 lần lúc tạo.
+model ApiClient {
+  id         Int       @id @default(autoincrement())
+  name       String    @unique                       // VD "mes", "erp"
+  keyHash    String    @unique @map("key_hash")
+  keyPrefix  String    @map("key_prefix")            // vài ký tự đầu của key để nhận diện
+  active     Boolean   @default(true)
+  createdAt  DateTime  @default(now()) @map("created_at")
+  lastUsedAt DateTime? @map("last_used_at")
+  revokedAt  DateTime? @map("revoked_at")
+
+  @@map("api_clients")
 }

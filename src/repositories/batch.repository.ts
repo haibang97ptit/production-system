@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../db/prisma';
 import { ParsedBatchReport } from '../types/batch.types';
 
@@ -188,33 +189,43 @@ export async function findBatchByNumber(batchNumber: string) {
   });
 }
 
+/**
+ * Danh sách batch có phân trang.
+ *
+ * Thứ tự luôn ổn định (có khóa phụ batchNumber) → không lặp / sót giữa các trang:
+ *  - Có updatedSince (đồng bộ tăng dần): updatedAt tăng dần — batch sửa trong lúc đang
+ *    phân trang sẽ dời xuống cuối, vẫn được lấy ở trang sau.
+ *  - Không có: overallStartTime giảm dần (mới nhất trước), batch chưa có giờ xếp cuối.
+ */
 export async function listBatches(params: {
   from?: Date;
   to?: Date;
+  updatedSince?: Date;
   productCode?: string;
-  limit?: number;
-  offset?: number;
+  limit: number;
+  offset: number;
 }) {
-  const { from, to, productCode, limit = 50, offset = 0 } = params;
+  const { from, to, updatedSince, productCode, limit, offset } = params;
 
-  const where: any = {};
-  if (from || to) {
-    where.overallStartTime = {};
-    if (from) where.overallStartTime.gte = from;
-    if (to) where.overallStartTime.lte = to;
-  }
+  const where: Prisma.BatchWhereInput = {};
+  if (from || to) where.overallStartTime = { gte: from, lte: to };
+  if (updatedSince) where.updatedAt = { gte: updatedSince };
   if (productCode) where.productCode = productCode;
+
+  const orderBy: Prisma.BatchOrderByWithRelationInput[] = updatedSince
+    ? [{ updatedAt: 'asc' }, { batchNumber: 'asc' }]
+    : [{ overallStartTime: { sort: 'desc', nulls: 'last' } }, { batchNumber: 'asc' }];
 
   const [items, total] = await Promise.all([
     prisma.batch.findMany({
       where,
       include: { machineRuns: { select: { machineId: true, machineType: true } } },
-      orderBy: { overallStartTime: 'desc' },
+      orderBy,
       take: limit,
       skip: offset,
     }),
     prisma.batch.count({ where }),
   ]);
 
-  return { items, total, limit, offset };
+  return { items, total };
 }

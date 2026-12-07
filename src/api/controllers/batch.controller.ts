@@ -1,6 +1,10 @@
 import { Request, Response, NextFunction } from 'express';
 import { findBatchByNumber, listBatches } from '../../repositories/batch.repository';
 import { computeRunEnergy, sumEnergyKwh } from '../../services/energy.service';
+import { z } from 'zod';
+
+const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 200;
 
 export async function getBatch(
   req: Request,
@@ -25,20 +29,50 @@ export async function getBatch(
   }
 }
 
+const isoDate = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/, 'ISO 8601 date/time')
+  .transform((s) => new Date(s))
+  .refine((d) => !isNaN(d.getTime()), 'invalid date');
+
+const listQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT),
+  offset: z.coerce.number().int().min(0).default(0),
+  from: isoDate.optional(),
+  to: isoDate.optional(),
+  updatedSince: isoDate.optional(),
+  productCode: z.string().trim().min(1).optional(),
+});
+
 export async function getBatches(
   req: Request,
   res: Response,
   next: NextFunction
 ): Promise<void> {
+  const parsed = listQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: {
+        message: 'Invalid query parameters',
+        details: parsed.error.issues.map((i) => ({ param: i.path.join('.'), message: i.message })),
+      },
+    });
+    return;
+  }
   try {
-    const from = req.query.from ? new Date(req.query.from as string) : undefined;
-    const to = req.query.to ? new Date(req.query.to as string) : undefined;
-    const productCode = req.query.productCode as string | undefined;
-    const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 50;
-    const offset = req.query.offset ? parseInt(req.query.offset as string, 10) : 0;
-
-    const result = await listBatches({ from, to, productCode, limit, offset });
-    res.json(result);
+    const q = parsed.data;
+    const { items, total } = await listBatches(q);
+    const nextOffset = q.offset + items.length;
+    res.json({
+      data: items,
+      pagination: {
+        total,
+        limit: q.limit,
+        offset: q.offset,
+        hasMore: nextOffset < total,
+        nextOffset: nextOffset < total ? nextOffset : null,
+      },
+    });
   } catch (e) {
     next(e);
   }
