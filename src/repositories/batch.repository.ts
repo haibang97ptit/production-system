@@ -39,6 +39,20 @@ async function doUpsert(
   sourceFile: string
 ): Promise<void> {
   await prisma.$transaction(async (tx) => {
+    // File được đọc lại (parser nâng cấp) có thể cho kết quả khác lần trước, VD sửa ngày bị đảo
+    // → giờ bắt đầu khác → khóa lần chạy khác. Xóa kết quả cũ của CHÍNH file này nếu không còn
+    // khớp, để không sinh bản trùng (1 bản ngày sai + 1 bản ngày đúng).
+    const stale = await tx.machineRun.findMany({
+      where: {
+        sourceFile,
+        NOT: { machineId: data.machineId, batchNumber: data.batchNumber, startTime: data.startTime },
+      },
+      select: { id: true, batchNumber: true },
+    });
+    if (stale.length > 0) {
+      await tx.machineRun.deleteMany({ where: { id: { in: stale.map((r) => r.id) } } });
+    }
+
     // Đảm bảo batch tồn tại
     await tx.batch.upsert({
       where: { batchNumber: data.batchNumber },
@@ -78,6 +92,7 @@ async function doUpsert(
     };
 
     let runId: number;
+    let writeSteps = true;
     if (!existingRun) {
       runId = (
         await tx.machineRun.create({
@@ -91,11 +106,14 @@ async function doUpsert(
       ).id;
     } else {
       runId = existingRun.id;
-      if (data.endTime.getTime() < existingRun.endTime.getTime()) return; // bản cũ hơn → bỏ qua
-      await tx.machineRun.update({ where: { id: runId }, data: runFields });
+      if (data.endTime.getTime() < existingRun.endTime.getTime()) {
+        writeSteps = false; // bản cũ hơn → giữ bản đang có
+      } else {
+        await tx.machineRun.update({ where: { id: runId }, data: runFields });
+      }
     }
 
-    if (data.steps.length > 0) {
+    if (writeSteps && data.steps.length > 0) {
       await tx.step.deleteMany({ where: { machineRunId: runId } });
       await tx.step.createMany({
         data: data.steps.map((s) => ({
@@ -111,22 +129,50 @@ async function doUpsert(
       });
     }
 
+    const touched = new Set([data.batchNumber, ...stale.map((r) => r.batchNumber)]);
+    for (const batchNumber of touched) await refreshBatchTotals(tx, batchNumber);
+  });
+}
+
+type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
+
+/** Tính lại giờ đầu/cuối của batch từ các lần chạy. Batch không còn lần chạy nào → xóa. */
+async function refreshBatchTotals(tx: Tx, batchNumber: string): Promise<void> {
+  const runs = await tx.machineRun.findMany({
+    where: { batchNumber },
+    select: { startTime: true, endTime: true },
+  });
+  if (runs.length === 0) {
+    await tx.batch.deleteMany({ where: { batchNumber } });
+    return;
+  }
+  const overallStart = new Date(Math.min(...runs.map((r) => r.startTime.getTime())));
+  const overallEnd = new Date(Math.max(...runs.map((r) => r.endTime.getTime())));
+  await tx.batch.update({
+    where: { batchNumber },
+    data: {
+      overallStartTime: overallStart,
+      overallEndTime: overallEnd,
+      totalDurationSeconds: Math.round((overallEnd.getTime() - overallStart.getTime()) / 1000),
+    },
+  });
+}
+
+/**
+ * File trước đây đọc được nhưng giờ (parser mới) xác định KHÔNG phải batch report
+ * → xóa dữ liệu đã lưu từ file đó.
+ */
+export async function removeRunsFromFile(sourceFile: string): Promise<void> {
+  await prisma.$transaction(async (tx) => {
     const runs = await tx.machineRun.findMany({
-      where: { batchNumber: data.batchNumber },
-      select: { startTime: true, endTime: true },
+      where: { sourceFile },
+      select: { id: true, batchNumber: true },
     });
-    const overallStart = new Date(Math.min(...runs.map((r) => r.startTime.getTime())));
-    const overallEnd = new Date(Math.max(...runs.map((r) => r.endTime.getTime())));
-    await tx.batch.update({
-      where: { batchNumber: data.batchNumber },
-      data: {
-        overallStartTime: overallStart,
-        overallEndTime: overallEnd,
-        totalDurationSeconds: Math.round(
-          (overallEnd.getTime() - overallStart.getTime()) / 1000
-        ),
-      },
-    });
+    if (runs.length === 0) return;
+    await tx.machineRun.deleteMany({ where: { id: { in: runs.map((r) => r.id) } } });
+    for (const batchNumber of new Set(runs.map((r) => r.batchNumber))) {
+      await refreshBatchTotals(tx, batchNumber);
+    }
   });
 }
 

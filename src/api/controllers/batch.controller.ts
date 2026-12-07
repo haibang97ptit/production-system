@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { findBatchByNumber, listBatches } from '../../repositories/batch.repository';
+import { computeRunEnergy, sumEnergyKwh } from '../../services/energy.service';
 
 export async function getBatch(
   req: Request,
@@ -13,7 +14,12 @@ export async function getBatch(
       res.status(404).json({ error: { message: `Batch ${batchNumber} not found` } });
       return;
     }
-    res.json(batch);
+    const machineRuns = batch.machineRuns.map((run) => ({ ...run, energy: computeRunEnergy(run) }));
+    res.json({
+      ...batch,
+      totalEnergyKwh: sumEnergyKwh(machineRuns.map((r) => r.energy)),
+      machineRuns,
+    });
   } catch (e) {
     next(e);
   }

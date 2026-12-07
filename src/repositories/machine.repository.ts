@@ -1,4 +1,5 @@
 import { prisma } from '../db/prisma';
+import { computeRunEnergy, sumEnergyKwh } from '../services/energy.service';
 
 export async function getMachineSummary(params: {
   machineId: string;
@@ -22,6 +23,7 @@ export async function getMachineSummary(params: {
 
   const totalRuns = runs.length;
   const totalRunSeconds = runs.reduce((s, r) => s + r.durationSeconds, 0);
+  const energies = runs.map((r) => computeRunEnergy(r));
 
   // Machine type: lấy từ run đầu tiên (thường không đổi)
   const machineType = runs[0]?.machineType ?? null;
@@ -33,13 +35,16 @@ export async function getMachineSummary(params: {
     totalBatches: totalRuns,
     totalRunSeconds,
     totalRunHours: +(totalRunSeconds / 3600).toFixed(2),
-    runs: runs.map((r) => ({
+    ratedPowerKw: energies.find((e) => e)?.ratedPowerKw ?? null,
+    totalEnergyKwh: sumEnergyKwh(energies),
+    runs: runs.map((r, i) => ({
       batchNumber: r.batchNumber,
       startTime: r.startTime,
       endTime: r.endTime,
       durationSeconds: r.durationSeconds,
       operator: r.operator,
       metadata: r.metadata,
+      energy: energies[i],
       steps: r.steps.map((s) => ({
         stepCounter: s.stepCounter,
         stepName: s.stepName,

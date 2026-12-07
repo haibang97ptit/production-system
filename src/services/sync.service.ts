@@ -3,8 +3,8 @@ import path from 'path';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { prisma } from '../db/prisma';
-import { parsePdfFile, NotABatchReportError } from '../parsers';
-import { upsertBatchReport } from '../repositories/batch.repository';
+import { parsePdfFile, NotABatchReportError, PARSER_VERSION } from '../parsers';
+import { upsertBatchReport, removeRunsFromFile } from '../repositories/batch.repository';
 
 interface SyncStats {
   scanned: number;
@@ -19,11 +19,6 @@ interface SyncStats {
 let lastSyncStats: SyncStats | null = null;
 let lastSyncAt: Date | null = null;
 
-// Lượt sync đầu tiên sau khi khởi động sẽ kiểm tra lại các file "ignored":
-// parser có thể vừa được nâng cấp (VD thêm model máy mới) → file trước đây
-// không nhận dạng được giờ có thể đọc được. Deploy = restart = tự kiểm tra lại.
-let ignoredRecheckDone = false;
-
 export function getLastSyncInfo(): {
   stats: SyncStats | null;
   at: Date | null;
@@ -37,10 +32,12 @@ export function getLastSyncInfo(): {
  *
  * Kết quả xử lý mỗi file:
  *  - parsed: parse thành công, lưu DB
- *  - skipped: đã parse trước, size không đổi
+ *  - skipped: đã xử lý trước (thành công / bỏ qua / lỗi), size không đổi, cùng PARSER_VERSION
  *  - ignored: không phải batch report → đánh dấu, không xử lý lại
  *  - pending: file vừa thay đổi (có thể đang copy dở) → để lượt sau
- *  - error: parse thất bại thật sự
+ *  - error: parse thất bại thật sự → không thử lại cho đến khi file đổi hoặc parser được nâng cấp
+ *
+ * Nâng PARSER_VERSION → mọi file (kể cả ignored / error) được xử lý lại 1 lần.
  *
  * Khóa của file = đường dẫn tương đối so với REPORT_ROOT_DIR (VD "CMI400-01/abc.pdf"),
  * để 2 máy sinh file trùng tên trong 2 thư mục con khác nhau không bị lẫn.
@@ -76,13 +73,12 @@ export async function syncReports(): Promise<SyncStats> {
     `Found ${pdfFiles.length} PDF file(s), processing ${config.SYNC_CONCURRENCY} in parallel`
   );
 
-  // Load list file đã xử lý để skip
-  const skipStatuses = ignoredRecheckDone ? ['success', 'ignored'] : ['success'];
-  if (!ignoredRecheckDone) logger.info('First sync since startup: re-checking ignored files');
+  // File đã xử lý bằng đúng phiên bản parser hiện tại → skip (nếu size không đổi)
   const alreadyProcessed = new Map<string, { size: number; status: string }>(
     (
       await prisma.parsedFile.findMany({
-        where: { status: { in: skipStatuses } },
+        where: { parserVersion: PARSER_VERSION },
+        select: { fileName: true, fileSize: true, status: true },
       })
     ).map((p) => [p.fileName, { size: p.fileSize, status: p.status }])
   );
@@ -93,7 +89,6 @@ export async function syncReports(): Promise<SyncStats> {
     const batch = pdfFiles.slice(i, i + concurrency);
     await Promise.all(batch.map((f) => processFile(f, alreadyProcessed, stats)));
   }
-  ignoredRecheckDone = true;
 
   stats.durationMs = Date.now() - startedAt;
   lastSyncStats = stats;
@@ -127,15 +122,21 @@ async function processFile(
     }
 
     const parsed = await parsePdfFile(filePath);
-    await upsertBatchReport(parsed, fileName);
+    try {
+      await upsertBatchReport(parsed, fileName);
+    } catch (dbError) {
+      // Lỗi ghi DB (mất kết nối, tranh chấp...) không phải lỗi của file → lượt sau thử lại
+      throw Object.assign(dbError as Error, { retryable: true });
+    }
 
     await prisma.parsedFile.upsert({
       where: { fileName },
-      create: { fileName, fileSize: stat.size, status: 'success' },
+      create: { fileName, fileSize: stat.size, status: 'success', parserVersion: PARSER_VERSION },
       update: {
         fileSize: stat.size,
         status: 'success',
         errorMsg: null,
+        parserVersion: PARSER_VERSION,
         parsedAt: new Date(),
       },
     });
@@ -152,13 +153,15 @@ async function processFile(
       stats.ignored++;
       logger.debug(`Ignored non-batch-report file: ${fileName}`);
       try {
+        await removeRunsFromFile(fileName);
         await prisma.parsedFile.upsert({
           where: { fileName },
-          create: { fileName, fileSize: stat?.size ?? 0, status: 'ignored' },
+          create: { fileName, fileSize: stat?.size ?? 0, status: 'ignored', parserVersion: PARSER_VERSION },
           update: {
             fileSize: stat?.size ?? 0,
             status: 'ignored',
             errorMsg: null,
+            parserVersion: PARSER_VERSION,
             parsedAt: new Date(),
           },
         });
@@ -168,6 +171,9 @@ async function processFile(
 
     stats.errors++;
     logger.error(`Failed to parse ${fileName}: ${err.message}`);
+    // Lỗi đọc file: ghi phiên bản hiện tại → không thử lại cho đến khi file đổi / parser nâng cấp.
+    // Lỗi ghi DB: phiên bản 0 → lượt sync sau thử lại.
+    const parserVersion = (err as { retryable?: boolean }).retryable ? 0 : PARSER_VERSION;
     try {
       await prisma.parsedFile.upsert({
         where: { fileName },
@@ -176,8 +182,15 @@ async function processFile(
           fileSize: stat?.size ?? 0,
           status: 'error',
           errorMsg: err.message,
+          parserVersion,
         },
-        update: { status: 'error', errorMsg: err.message, parsedAt: new Date() },
+        update: {
+          fileSize: stat?.size ?? 0,
+          status: 'error',
+          errorMsg: err.message,
+          parserVersion,
+          parsedAt: new Date(),
+        },
       });
     } catch {}
   }

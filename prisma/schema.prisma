@@ -76,7 +76,8 @@ model ParsedFile {
   fileSize    Int      @map("file_size")
   fileHash    String?  @map("file_hash")     // Có thể dùng MD5/SHA để phát hiện file bị sửa
   parsedAt    DateTime @default(now()) @map("parsed_at")
-  status      String                          // 'success' | 'error'
+  status      String                          // 'success' | 'ignored' | 'error'
+  parserVersion Int    @default(0) @map("parser_version")  // PARSER_VERSION lúc đọc file; khác bản hiện tại → đọc lại
   errorMsg    String?  @map("error_msg")
 
   @@map("parsed_files")

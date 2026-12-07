@@ -236,16 +236,32 @@ Không cần làm gì. Copy file PDF vào folder NAS, worker tự nhận.
    ];
    ```
 
-3. Rebuild:
+3. Tăng `PARSER_VERSION` trong `src/parsers/index.ts` (để các file trước đây bị bỏ qua được đọc lại).
+
+4. Thêm công suất máy vào `src/config/machine-power.ts` (để API tính điện năng).
+
+5. Rebuild:
    ```
    docker compose up -d --build
    ```
+
+## Sửa parser
+
+Mỗi khi sửa parser làm thay đổi kết quả của file đã đọc (sửa ngày, thêm step...): **tăng `PARSER_VERSION`**
+trong `src/parsers/index.ts`. Khi khởi động, mọi file đọc bằng phiên bản cũ được đọc lại và kết quả cũ
+của chính file đó bị thay thế → **không cần xóa database**.
+
+## Điện năng
+
+API trả thêm `energy` cho mỗi lần chạy và `totalEnergyKwh` cho batch:
+`energyKwh = công suất danh định (kW) × thời gian máy chạy (giờ)`, thời gian chạy = tổng thời gian các step.
+Công suất lấy từ `src/config/machine-power.ts` (theo file `power consumption/Power consumption (Main Eq).xlsx`).
 
 ---
 
 ## Ghi chú
 
 - Parser dựa vào **cấu trúc PDF cố định**. Nếu vendor nâng cấp phần mềm và đổi layout, cần chỉnh parser — nên lưu vài file mẫu cũ để regression test.
-- File đã parse thành công **không parse lại** (theo dõi qua `parsed_files` + so sánh file size). Muốn parse lại: `DELETE FROM parsed_files WHERE file_name = '...';`
+- File đã xử lý **không đọc lại** nếu kích thước không đổi và cùng `PARSER_VERSION` (theo dõi qua `parsed_files`). Muốn đọc lại 1 file: `DELETE FROM parsed_files WHERE file_name = '...';`
 - Worker skip lần chạy tiếp theo nếu lần trước còn đang chạy → tránh chồng chéo.
 - Sync xử lý SONG SONG theo `SYNC_CONCURRENCY` (mặc định 5) — tăng số này nếu server mạnh, giảm nếu OOM.

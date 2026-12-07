@@ -16,10 +16,17 @@ interface GeaEvent {
 }
 
 const EVENT_STAMP_LINE_RE = /^\s*(\d{1,2}[-./]\d{1,2}[-./]\d{4}\s+\d{1,2}:\d{2}:\d{2})\s*$/;
-const PRINT_DATE_RE = /Print Date\/Time:\s*\n\s*(\d{1,2}[-./]\d{1,2}[-./]\d{4}\s+\d{1,2}:\d{2}:\d{2})/g;
-// "Recipe started in operation 3 (Soaking HSG)", "Change of a operation to operation 4 (Washing HSG)"
+// Các loại sự kiện trong mục Alarms & Events
+const EVENT_TYPES = 'Value changed|Process|Alarm Incoming|Alarm Outgoing|Incoming Conf\\.|Outgoing Conf\\.|Login|Logout';
+const EVENT_TYPE_LINE_RE = new RegExp(`^(?:${EVENT_TYPES})$`);
+const GLUED_EVENT_TYPE_RE = new RegExp(`^([\\s\\S]*?)(${EVENT_TYPES})\\s*$`);
+// Dòng dữ liệu của step: mốc giờ đứng 1 mình, 1 dấu cách (dòng tổng kết dùng 2 dấu cách)
+const SAMPLE_STAMP_LINE_RE = /^(\d{1,2}[-./]\d{1,2}[-./]\d{4} \d{1,2}:\d{2}:\d{2})$/gm;
+const PRINT_DATE_RE =/Print Date\/Time:\s*\n\s*(\d{1,2}[-./]\d{1,2}[-./]\d{4}\s+\d{1,2}:\d{2}:\d{2})/g;
+// "Recipe started in operation 3 (Soaking HSG)", "Change of a operation to operation 4 (Washing HSG)",
+// "Manual change of a operation to operation 2 (NGAM)"
 const OPERATION_EVENT_RE =
-  /(?:Recipe (started|stopped) in|Change of a operation to) operation (\d+) \(([^)]+)\)/;
+  /(?:Recipe (started|stopped) in|(?:Manual )?change of a operation to) operation (\d+) \(([^)]+)\)/i;
 
 /** Tên file GEA kèm giờ bắt đầu: "CN018150_WIP_110425-01_2025-04-11 130234.pdf" */
 function startTimeFromFileName(fileName: string | undefined): Date | null {
@@ -35,6 +42,14 @@ function tryParseTime(stamp: string, fmt: DateFormat): number | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Giờ của 1 sự kiện: mốc tự nói rõ định dạng (ngày hoặc tháng > 12) thì theo mốc đó,
+ * không thì theo định dạng chung của file. Alarm cũ có thể theo định dạng khác phần còn lại.
+ */
+function parseEventTime(stamp: string, fileFormat: DateFormat): number | null {
+  return tryParseTime(stamp, detectDateFormatStrict(stamp) ?? fileFormat);
 }
 
 /**
@@ -59,7 +74,9 @@ export class GeaBatchReportParser implements BatchReportParser {
 
   private timingRegex(): RegExp {
     return new RegExp(
-      `(${this.DATE_PATTERN})\\n(${this.DATE_PATTERN})\\n\\s*(\\d+:\\d{2}:\\d{2}|N/A)\\n\\s*Step Start Time:\\n\\s*Step End Time:\\n\\s*Step Duration:`,
+      // Report in lại (VD GFB PRO 30 "230039 fatalmed 60.pdf") dồn 3 giá trị và 3 nhãn lên 1 dòng:
+      //   "07/03/2023  08:51:0407/03/2023  10:17:24 1:26:20\n Step Start Time: Step End Time: Step Duration:"
+      `(${this.DATE_PATTERN})\\n?(${this.DATE_PATTERN})\\s*(\\d+:\\d{2}:\\d{2}|N/A)\\n\\s*Step Start Time:\\s*Step End Time:\\s*Step Duration:`,
       'g'
     );
   }
@@ -78,23 +95,41 @@ export class GeaBatchReportParser implements BatchReportParser {
     const general = this.parseGeneralInfo(pdfText);
     const events = this.extractEvents(pdfText);
     const stepStamps = [...pdfText.matchAll(this.timingRegex())].flatMap((m) => [m[1], m[2]]);
+    // Định dạng chỉ suy từ giờ step (hoặc sự kiện chuyển công đoạn nếu không có bảng step):
+    // alarm cũ trong cùng file có thể theo định dạng khác (VD step "10/01/2026" = tháng/ngày
+    // nhưng alarm tối hôm trước "30/09/2026" = ngày/tháng).
+    const primaryStamps =
+      stepStamps.length > 0
+        ? stepStamps
+        : events.filter((e) => OPERATION_EVENT_RE.test(e.description)).map((e) => e.stamp);
     const stampFormat = this.detectStampFormat(
       pdfText,
+      primaryStamps,
       [...stepStamps, ...events.map((e) => e.stamp)],
-      stepStamps[0] ?? events[0]?.stamp,
       general,
       startTimeFromFileName(fileName)
     );
 
-    // Một số report (VD GFB PRO 60 vệ sinh WIP) xuất không kèm Process Variables → không có
-    // bảng step. Khi đó dựng step từ sự kiện chuyển công đoạn trong Alarms & Events.
-    const steps = /Step Counter:/i.test(pdfText)
-      ? this.parseSteps(pdfText, stampFormat)
-      : this.stepsFromOperationEvents(events, stampFormat);
-    if (steps.length === 0) {
-      throw new Error('GEA parser: could not extract any step');
-    }
+    // Một số report (VD GFB PRO 60 vệ sinh WIP) xuất không kèm Process Variables, hoặc có mục đó
+    // nhưng ghi "No Data Found!" → không có bảng step. Khi đó dựng step từ sự kiện chuyển công
+    // đoạn trong Alarms & Events.
+    let steps = /Step Counter:/i.test(pdfText) ? this.parseSteps(pdfText, stampFormat) : [];
+    if (steps.length === 0) steps = this.stepsFromOperationEvents(events, stampFormat);
     this.assignStepOperators(steps, events, stampFormat, general.operator);
+
+    const metadata: Record<string, unknown> = {};
+    if (general.batchEndUser) metadata.batchEndUser = general.batchEndUser;
+
+    let startTime: Date;
+    let endTime: Date;
+    if (steps.length > 0) {
+      startTime = steps[0].startTime;
+      endTime = steps[steps.length - 1].endTime;
+    } else {
+      // Không có dữ liệu step nào → vẫn lưu lần chạy theo giờ trên header (batch vẫn đi qua máy)
+      [startTime, endTime] = this.headerWindow(pdfText, general, startTimeFromFileName(fileName));
+      metadata.noProcessData = true;
+    }
 
     return {
       batchNumber: general.batchNumber,
@@ -104,16 +139,42 @@ export class GeaBatchReportParser implements BatchReportParser {
       machineType: general.machineType,
       processType: general.processType,
       operator: general.operator,
-      startTime: steps[0].startTime,
-      endTime: steps[steps.length - 1].endTime,
-      durationSeconds: Math.round(
-        (steps[steps.length - 1].endTime.getTime() -
-          steps[0].startTime.getTime()) /
-          1000
-      ),
+      startTime,
+      endTime,
+      durationSeconds: Math.round((endTime.getTime() - startTime.getTime()) / 1000),
       steps,
-      metadata: general.batchEndUser ? { batchEndUser: general.batchEndUser } : undefined,
+      metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
     };
+  }
+
+  /**
+   * Giờ bắt đầu / kết thúc trên header. Định dạng: tự suy từ các mốc header nếu rõ, không thì
+   * chọn cách đọc gần giờ trong tên file nhất, cuối cùng mặc định ngày/tháng.
+   */
+  private headerWindow(
+    text: string,
+    header: { headerStart: string; headerEnd: string },
+    fileNameStart: Date | null
+  ): [Date, Date] {
+    const headerStamps = [
+      header.headerStart,
+      header.headerEnd,
+      ...[...text.matchAll(PRINT_DATE_RE)].map((m) => m[1]),
+    ];
+    let fmt: DateFormat = detectDateFormatStrict(headerStamps.join('\n')) ?? 'dd/mm';
+    if (!detectDateFormatStrict(headerStamps.join('\n')) && fileNameStart) {
+      const gap = (f: DateFormat) => {
+        const t = tryParseTime(header.headerStart, f);
+        return t === null ? Infinity : Math.abs(t - fileNameStart.getTime());
+      };
+      fmt = gap('mm/dd') < gap('dd/mm') ? 'mm/dd' : 'dd/mm';
+    }
+    const start = parseVnDateTime(header.headerStart, fmt);
+    const end = parseVnDateTime(header.headerEnd, fmt);
+    if (end.getTime() < start.getTime()) {
+      throw new Error('GEA parser: no step data and header end is before start');
+    }
+    return [start, end];
   }
 
   private parseGeneralInfo(text: string): {
@@ -129,7 +190,7 @@ export class GeaBatchReportParser implements BatchReportParser {
     headerEnd: string; // "End Date/Time" trên header (chuỗi gốc)
   } {
     const machineMatch = text.match(
-      /\n([A-Z][A-Za-z0-9 ]+?)([A-Z]{2}\d{6,8})\nType:/
+      /\n([A-Z][A-Za-z0-9 ]+?)\n?([A-Z]{2}\d{6,8})\nType:/
     );
     if (!machineMatch) {
       throw new Error('Cannot parse machine header (Model + ProjectNumber)');
@@ -152,7 +213,13 @@ export class GeaBatchReportParser implements BatchReportParser {
       `(${this.DATE_PATTERN})(${this.DATE_PATTERN})([A-Za-z0-9-]+?)(?=[A-Z][A-Za-z]|$)`,
       'm'
     );
-    const headerMatch = text.match(headerRegex);
+    //   KIỂU C (report in lại, VD GFB PRO 30 "230039 fatalmed 60.pdf"): mỗi giá trị 1 dòng
+    //     "07/03/2023 08:50:55\n07/03/2023 15:07:08\n230039\n"
+    const headerRegexC = new RegExp(
+      `^(${this.DATE_PATTERN})\\n(${this.DATE_PATTERN})\\n([A-Za-z0-9][A-Za-z0-9.-]*)$`,
+      'm'
+    );
+    const headerMatch = text.match(headerRegex) ?? text.match(headerRegexC);
     if (!headerMatch) {
       throw new Error('Cannot parse batch header line');
     }
@@ -165,6 +232,8 @@ export class GeaBatchReportParser implements BatchReportParser {
     } else {
       const ptPrevLine = text.match(/\n([^\n]+?)\nProcess Type:/);
       if (ptPrevLine) processType = ptPrevLine[1].trim();
+      // Report in lại: "Fluid BedProcess Type:"
+      else processType = text.match(/\n([^\n]+?)Process Type:/)?.[1].trim();
     }
 
     const productCodeMatch = text.match(/([A-Za-z0-9_-]+)\nProduct Code -:/);
@@ -175,9 +244,15 @@ export class GeaBatchReportParser implements BatchReportParser {
     //   "Mai Hoang ThoaiDang Phat Vinh"  → bắt đầu Mai Hoang Thoai, kết thúc Dang Phat Vinh
     // Chỗ nối = chữ thường đứng liền chữ hoa (trong 1 tên các chữ luôn cách nhau dấu cách).
     const usersMatch = text.match(/([A-Za-z ]+)\nBatch Start User:/);
+    // Report in lại: người bắt đầu và kết thúc nằm 2 dòng riêng "Le Thanh Loc\nLe Thanh Loc\nBatch Start User:"
+    const usersTwoLines = text.match(/\n([A-Z][A-Za-z ]+)\n([A-Z][A-Za-z ]+)\nBatch Start User:/);
     let operator: string | undefined;
     let batchEndUser: string | undefined;
-    if (usersMatch) {
+    // Bố cục thường: dòng trước tên là tiêu đề "Batch Report" → không phải tên người
+    if (usersTwoLines && usersTwoLines[1].trim() !== 'Batch Report') {
+      operator = usersTwoLines[1].trim();
+      batchEndUser = usersTwoLines[2].trim();
+    } else if (usersMatch) {
       const full = usersMatch[1].trim();
       const parts = full.split(/(?<=[a-z])(?=[A-Z])/).map((p) => p.trim());
       if (parts.length === 2) {
@@ -213,12 +288,13 @@ export class GeaBatchReportParser implements BatchReportParser {
   private detectStampFormat(
     text: string,
     stamps: string[],
-    firstStamp: string | undefined,
+    allStamps: string[],
     header: { headerStart: string; headerEnd: string },
     fileNameStart: Date | null
   ): DateFormat {
     const strict = detectDateFormatStrict(stamps.join('\n'));
     if (strict) return strict;
+    const firstStamp = stamps[0];
 
     const headerStamps = [
       header.headerStart,
@@ -226,7 +302,7 @@ export class GeaBatchReportParser implements BatchReportParser {
       ...[...text.matchAll(PRINT_DATE_RE)].map((m) => m[1]),
     ];
     let rest = text;
-    for (const s of new Set(stamps)) rest = rest.split(s).join(' ');
+    for (const s of new Set(allStamps)) rest = rest.split(s).join(' ');
     const headerFormat =
       detectDateFormatStrict(headerStamps.join('\n')) ?? detectDateFormatStrict(rest) ?? 'dd/mm';
     if (!firstStamp) return headerFormat;
@@ -258,7 +334,7 @@ export class GeaBatchReportParser implements BatchReportParser {
     let lastTime: number | null = null;
 
     for (const e of events) {
-      const time = tryParseTime(e.stamp, fmt);
+      const time = parseEventTime(e.stamp, fmt);
       if (time === null) continue;
       lastTime = time;
       const m = e.description.match(OPERATION_EVENT_RE);
@@ -306,9 +382,15 @@ export class GeaBatchReportParser implements BatchReportParser {
           buffer.push(line);
           continue;
         }
-        const type = (buffer.pop() ?? '').trim();
+        let type = (buffer[buffer.length - 1] ?? '').trim();
+        let rawDescription = buffer.slice(0, -1).join('');
+        // Report in lại: loại sự kiện dính liền cuối nội dung, VD "...(Say bon)Process"
+        if (!EVENT_TYPE_LINE_RE.test(type)) {
+          const glued = buffer.join('').match(GLUED_EVENT_TYPE_RE);
+          if (glued) [, rawDescription, type] = glued;
+        }
         // Nối thẳng, không thêm dấu cách: PDF cắt dòng giữa chữ nhưng giữ nguyên dấu cách gốc
-        const description = buffer.join('').replace(/\s+/g, ' ').trim();
+        const description = rawDescription.replace(/\s+/g, ' ').trim();
         buffer = [];
         if (!description) continue;
         const user = description.match(/\s-\s*by\s+(.+?)\s*$/)?.[1];
@@ -334,7 +416,8 @@ export class GeaBatchReportParser implements BatchReportParser {
       .filter((e) => e.user)
       .map((e) => {
         try {
-          return { time: parseVnDateTime(e.stamp, fmt).getTime(), user: e.user as string };
+          const time = parseEventTime(e.stamp, fmt);
+          return time === null ? null : { time, user: e.user as string };
         } catch {
           return null;
         }
@@ -361,7 +444,7 @@ export class GeaBatchReportParser implements BatchReportParser {
 
   private parseSteps(text: string, dateFormat: DateFormat): ParsedStep[] {
     const stepDefRegex = /Step Counter:\n(\d+)\nStep Name:\n([^\n]+)/g;
-    const stepDefs: { counter: number; name: string }[] = [];
+    const stepDefs: { counter: number; name: string; index: number }[] = [];
     const seen = new Set<number>();
     let m: RegExpExecArray | null;
 
@@ -369,7 +452,7 @@ export class GeaBatchReportParser implements BatchReportParser {
       const counter = parseInt(m[1], 10);
       if (!seen.has(counter)) {
         seen.add(counter);
-        stepDefs.push({ counter, name: m[2].trim() });
+        stepDefs.push({ counter, name: m[2].trim(), index: m.index + m[0].length });
       }
     }
 
@@ -390,6 +473,12 @@ export class GeaBatchReportParser implements BatchReportParser {
     }
 
     return stepDefs.map((def, i) => {
+      // Các step CUỐI có thể thiếu dòng tổng kết (report xuất khi step chưa xong / bị cắt)
+      // → lấy giờ từ các dòng dữ liệu (mốc 30 giây) của chính step đó.
+      if (!timings[i] && i >= timings.length) {
+        const fromSamples = this.stepFromSamples(text, def, stepDefs[i + 1]?.index, dateFormat);
+        if (fromSamples) return fromSamples;
+      }
       const t = timings[i];
       if (!t) throw new Error(`Missing timing data for step ${def.counter}`);
       const durationSeconds =
@@ -405,5 +494,29 @@ export class GeaBatchReportParser implements BatchReportParser {
         dataPoints: dataPointsList[i],
       };
     });
+  }
+
+  /** Step không có dòng tổng kết: giờ đầu/cuối = mốc dữ liệu đầu/cuối nằm sau tên step. */
+  private stepFromSamples(
+    text: string,
+    def: { counter: number; name: string; index: number },
+    nextDefIndex: number | undefined,
+    dateFormat: DateFormat
+  ): ParsedStep | null {
+    const segment = text.slice(def.index, nextDefIndex);
+    const stamps = [...segment.matchAll(SAMPLE_STAMP_LINE_RE)]
+      .map((s) => tryParseTime(s[1], dateFormat))
+      .filter((t): t is number => t !== null);
+    if (stamps.length === 0) return null;
+    const start = Math.min(...stamps);
+    const end = Math.max(...stamps);
+    return {
+      stepCounter: def.counter,
+      stepName: def.name,
+      startTime: new Date(start),
+      endTime: new Date(end),
+      durationSeconds: Math.round((end - start) / 1000),
+      dataPoints: stamps.length,
+    };
   }
 }
